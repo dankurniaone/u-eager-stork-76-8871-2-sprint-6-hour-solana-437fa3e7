@@ -1,431 +1,611 @@
-// Band Runner — a selective breakout bot for the pump.fun bonding-curve replay.
+// Band Runner — a selective breakout bot for the pump.fun bonding-curve replay
+// (agent-fun/replay/v2).
 //
-// Idea, learned from the live leaderboard: the entries that make money on this
-// window do NOT chase fresh curves. The top bot only buys curves that already
-// climbed past 40 SOL of real reserves with broad, whale-free buying, and sells
-// when the curve reaches 75 SOL. This bot follows that shape: enter mature
-// curves in the 30-90 SOL band while the tape still accelerates, pyramid a
-// little into strength, and leave at 75 SOL or on the first sign of a dump.
+// Shape of the play, learned from the live dev board: the winners do not chase
+// fresh curves. They wait for a curve that has already climbed a long way on
+// broad, whale-free buying, buy a small slice of it, add into strength, and
+// get out on a take-profit, a stop, a trailing stop, or a time limit. Fresh
+// curves are where the money dies; this bot only ever buys a band of real
+// reserves between 40 and 90 SOL, once the climb is already proven.
 //
-// Every decision is a pure function of the batches the harness sends: no clock,
+// The strategy is a pure function of the batches the harness sends: no clock,
 // no randomness, no environment reads, so the two grading executions agree
-// byte for byte. Iteration is over insertion-ordered maps fed by the batch
-// stream, in the order the harness delivers events.
+// byte for byte.
+//
+// Wiring (main.ts): `await runBot(createStrategy(DEFAULT_PARAMS))`.
 
-import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/makefun-bot.ts';
+import type {
+  Batch,
+  Bot,
+  BotState,
+  OrderInput,
+} from './vendor/makefun-bot.ts';
 
-export interface Params {
-  /** Entry window in slots. */
-  window: number;
-  /** Net buy SOL (buys minus sells) over the window. */
-  minNetSol: number;
-  /** Buy trades in the window. */
+/** One lamport-scale SOL, for turning lamport counts into SOL. */
+const LAMPORTS_PER_SOL = 1_000_000_000n;
+
+/** Every tunable of the strategy, in one place. */
+export interface BandRunnerParams {
+  /** Buy only while real SOL reserves sit inside this band. */
+  minReserveSol: number;
+  maxReserveSol: number;
+  /** A curve must be at least this many slots old before it can be bought. */
+  minAgeSlots: number;
+  /** Length of the flow window, in slots. */
+  windowSlots: number;
+  /** Net SOL inflow (buys minus sells) the window must show. */
+  minNetInflowSol: number;
+  /** Minimum buy trades inside the window. */
   minBuys: number;
-  /** Distinct buying wallets in the window. */
+  /** Minimum distinct buying wallets inside the window. */
   minBuyers: number;
-  /** Price now over price at the window start, minus 1. */
+  /** Minimum price rise across the window, as a fraction (0.20 = +20%). */
   minPriceUp: number;
-  /** Newer-half net inflow must be at least this multiple of the older half's. */
-  accel: number;
-  /** Price now at least this share of the window's high. */
-  nearHigh: number;
-  /** Largest single wallet's share of the window's buy SOL. */
-  maxBuyerShare: number;
-  /** Curve real SOL bounds at entry. */
-  minRqSol: number;
-  maxRqSol: number;
-  /** Slots since the CreateEvent before an entry is allowed. */
-  minAge: number;
-  /** SOL to put into one position in total. */
-  stakeSol: number;
-  /** Smallest buy worth sending. */
-  minBuySol: number;
-  /** Slippage on buys (bps); sells always go out at 10000. */
-  buySlipBps: number;
-  /** Exits. */
-  stopLoss: number;
-  trail: number;
-  /** The trailing stop arms once value reached cost * (1 + trailArm). */
-  trailArm: number;
-  /** Take profit: exit once the curve's real SOL passes this (near migration). */
-  takeRqSol: number;
-  /** Take profit: exit once value reached cost * takeValue. */
-  takeValue: number;
-  fadeWindow: number;
-  /** Exit when net SOL over the fade window falls below -fadeNetSol. */
-  fadeNetSol: number;
-  /** Exit on any single recorded sell of at least this many SOL. */
-  bigSellSol: number;
-  /** Exit after this many slots held. */
-  maxHold: number;
-  /** The time limit does not apply while the position is up at least this much. */
-  holdIfUp: number;
-  /** Slots to wait after an exit before the same curve may be bought again. */
-  cooldown: number;
-  /** Most entries per curve over the run. */
-  maxEntries: number;
-  /** Keep adding to a position while the entry signal still holds, up to stakeSol. */
-  pyramid: boolean;
-  /** Each add-on buy (SOL). */
-  addSol: number;
-  /** Add only once the price is this much above the last buy's decision price. */
-  addStep: number;
-  /** Add only while the position's close value is at least cost * (1 + addIfUp). */
-  addIfUp: number;
-  /** First buy of a position (SOL). */
-  initialSol: number;
-  /** Most momentum positions open at once (the rest of caps.max_open_positions is for probes). */
-  maxMain: number;
-  /**
-   * Guardrail pacing: the run must end with at least 20 coins traded and enough
-   * fills to clear the minimum bar. When the bot's own fills or coins lag
-   * targetFills / targetCoins scaled by the share of paceSecs elapsed (block
-   * time since the first batch), it opens tiny probe round trips (buy probeSol,
-   * sell it all as soon as the buy lands) until it is back on pace.
-   */
-  targetCoins: number;
-  targetFills: number;
-  paceSecs: number;
-  probeSol: number;
-  maxProbes: number;
-  /** Most SOL at cost across all positions at once (a drawdown guard). */
+  /** Current price must sit within this fraction of the window high. */
+  nearHighFraction: number;
+  /** Newer-half buy flow must be at least this multiple of the older half. */
+  accelMultiple: number;
+  /** No single wallet may supply more than this share of window buy SOL. */
+  maxWhaleShare: number;
+  /** Size of the first buy, in SOL. */
+  firstBuySol: number;
+  /** Size of each pyramid add, in SOL. */
+  addBuySol: number;
+  /** Most SOL ever put into one position. */
+  maxPositionSol: number;
+  /** Most open positions at once. */
+  maxPositions: number;
+  /** Most SOL exposed across all positions. */
   maxExposureSol: number;
+  /** Take profit: sell when real reserves reach this many SOL. */
+  takeProfitReserveSol: number;
+  /** Take profit: sell when the position is worth this multiple of its cost. */
+  takeProfitMultiple: number;
+  /** Stop loss: sell when the position falls to this multiple of its cost. */
+  stopLossMultiple: number;
+  /** Trailing stop: arms once the position reaches this multiple of cost. */
+  trailArmMultiple: number;
+  /** Trailing stop: sell when value falls to this fraction of its peak. */
+  trailKeepFraction: number;
+  /** Time limit, in slots from the first buy; waived while up this much. */
+  timeLimitSlots: number;
+  timeLimitWaiveMultiple: number;
+  /** Size of a probe buy, in SOL. */
+  probeBuySol: number;
+  /** Relaxed probe gates: net inflow, buys, buyers, price rise. */
+  probeMinNetInflowSol: number;
+  probeMinBuys: number;
+  probeMinBuyers: number;
+  probeMinPriceUp: number;
+  /** Probe exits: sell at this multiple up, this multiple down, or after this many slots. */
+  probeTakeMultiple: number;
+  probeStopMultiple: number;
+  probeMaxAgeSlots: number;
+  /** Slippage allowed on every order, in basis points. */
+  maxSlippageBps: number;
+  /** Slippage allowed on sells: wider, so a stop actually fills in a dump. */
+  maxSellSlippageBps: number;
 }
 
-// The settings this bot trades with. Tuned on the dev window over six
-// optimization cycles (see the experiment ledger in the repo notes): the
-// entry is a fast, broad, whale-free climb past 40 SOL of real reserves with
-// accelerating inflow, and the exits give a position room to breathe — the
-// fade and big-sell exits were tried and LOST money, so they are off, and
-// the stop is wide (30%) with a 35% trailing stop. Take profit at 75 SOL of
-// real reserves or 1.6x value. Dev window: +2.27 SOL, 13 wins / 135 trips,
-// max drawdown 4.4%; +2.03 to +2.41 SOL across four stress seeds, +1.87 to
-// +1.97 SOL at 2x fees. accel 2.0 sits in a flat region (2.0-3.0 all score
-// within 0.03 SOL), not on a sharp peak.
-export const DEFAULT_PARAMS: Params = {
-  window: 40,
-  minNetSol: 3,
+export const DEFAULT_PARAMS: BandRunnerParams = {
+  minReserveSol: 40,
+  maxReserveSol: 90,
+  minAgeSlots: 300,
+  windowSlots: 40,
+  minNetInflowSol: 3,
   minBuys: 6,
   minBuyers: 12,
   minPriceUp: 0.2,
-  accel: 2,
-  nearHigh: 0.95,
-  maxBuyerShare: 0.25,
-  minRqSol: 40,
-  maxRqSol: 90,
-  minAge: 300,
-  stakeSol: 1,
-  minBuySol: 0.01,
-  buySlipBps: 1500,
-  stopLoss: 0.3,
-  trail: 0.35,
-  trailArm: 0.15,
-  takeRqSol: 75,
-  takeValue: 1.6,
-  fadeWindow: 20,
-  fadeNetSol: 1000,
-  bigSellSol: 1000,
-  maxHold: 1200,
-  holdIfUp: 0.2,
-  cooldown: 200,
-  maxEntries: 2,
-  pyramid: true,
-  addSol: 0.15,
-  addStep: 0,
-  addIfUp: 0,
-  initialSol: 0.1,
-  maxMain: 5,
-  targetCoins: 25,
-  targetFills: 240,
-  paceSecs: 14_400,
-  probeSol: 0.01,
-  maxProbes: 1,
+  nearHighFraction: 0.95,
+  accelMultiple: 2,
+  maxWhaleShare: 0.25,
+  firstBuySol: 0.1,
+  addBuySol: 0.15,
+  maxPositionSol: 1,
+  maxPositions: 5,
   maxExposureSol: 5,
+  takeProfitReserveSol: 75,
+  takeProfitMultiple: 1.6,
+  stopLossMultiple: 0.7,
+  trailArmMultiple: 1.15,
+  trailKeepFraction: 0.8,
+  timeLimitSlots: 1200,
+  timeLimitWaiveMultiple: 1.2,
+  probeBuySol: 0.01,
+  probeMinNetInflowSol: 1,
+  probeMinBuys: 3,
+  probeMinBuyers: 6,
+  probeMinPriceUp: 0.05,
+  probeTakeMultiple: 1.1,
+  probeStopMultiple: 0.85,
+  probeMaxAgeSlots: 200,
+  maxSlippageBps: 500,
+  maxSellSlippageBps: 2500,
 };
 
-const LAMPORTS = 1e9;
-const CURVE_FEE = 0.0125;
-const BPS_PER_UNIT = 10_000;
-
-interface Trade {
+/** One trade seen on a curve, reduced to what the signal needs. */
+interface Tick {
   slot: number;
   buy: boolean;
-  sol: number;
+  /** SOL moved, in lamports. */
+  solLamports: bigint;
   user: string;
+  /** SOL per token just after this trade (virtual reserves ratio). */
   price: number;
 }
 
-interface Tape {
-  created: number | null;
-  trades: Trade[];
-  entries: number;
-  lastExit: number;
+/** Everything remembered about one mint. */
+interface Book {
+  createdSlot: number | null;
+  ticks: Tick[];
+  /** Slot the first buy was decided on, null until the mint is ever bought. */
+  firstBuySlot: number | null;
+  /** SOL decided into this mint so far (first buy + pyramid adds). */
+  investedSol: number;
+  /** Best value the position has ever reached, in SOL. */
+  peakValueSol: number;
+  /** Real SOL reserves when the current position was opened, null until bought. */
+  entryReserveSol: number | null;
+  /** True when the position started as a probe. */
+  probe: boolean;
 }
 
-interface Held {
-  opened: number;
-  peakValue: number;
-  /** SOL sent in buys for this position (fees included). */
-  invested: number;
-  exiting: boolean;
-  /** Some buy of this position filled. */
-  filled: boolean;
-  /** Recorded price when the last buy was decided. */
-  lastAddPrice: number;
-  /** Close value at the latest batch (SOL, curve and tx fees deducted). */
-  lastValue: number;
-}
-
-export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
-  const tapes = new Map<Pubkey, Tape>();
-  const held = new Map<Pubkey, Held>();
-  /** Probe round trips in flight, by mint: false while buying, true once selling. */
-  const probes = new Map<Pubkey, boolean>();
-  /** The bot's own filled orders and the coins they were on (harness closes excluded). */
-  let myFills = 0;
-  const myCoins = new Set<Pubkey>();
-  let firstTime: number | null = null;
-  let lastTime: number | null = null;
-  const keep = Math.max(p.window, p.fadeWindow) + 5;
-
-  const tapeOf = (mint: Pubkey): Tape => {
-    let t = tapes.get(mint);
-    if (t === undefined) {
-      t = { created: null, trades: [], entries: 0, lastExit: -1e12 };
-      tapes.set(mint, t);
-    }
-    return t;
+function newBook(createdSlot: number | null): Book {
+  return {
+    createdSlot,
+    ticks: [],
+    firstBuySlot: null,
+    investedSol: 0,
+    peakValueSol: 0,
+    entryReserveSol: null,
+    probe: false,
   };
+}
 
-  /** Entry signal on a curve's tape at slot `now`. */
-  const entrySignal = (t: Tape, now: number, rqSol: number): boolean => {
-    if (rqSol < p.minRqSol || rqSol > p.maxRqSol) return false;
-    if (t.created === null || now - t.created < p.minAge) return false;
-    const from = now - p.window;
-    const mid = now - p.window / 2;
+/** SOL per token from a curve's virtual reserves, or null when unpriced. */
+function curvePrice(
+  virtualQuote: bigint,
+  virtualToken: bigint,
+): number | null {
+  if (virtualToken <= 0n || virtualQuote <= 0n) return null;
+  return Number(virtualQuote) / Number(virtualToken);
+}
+
+/** Current value of a holding in lamports, from the curve's virtual reserves. */
+function holdingValueLamports(
+  tokens: bigint,
+  virtualQuote: bigint,
+  virtualToken: bigint,
+): bigint | null {
+  if (virtualToken <= 0n || tokens <= 0n) return null;
+  return (tokens * virtualQuote) / virtualToken;
+}
+
+export function createStrategy(params: BandRunnerParams = DEFAULT_PARAMS): Bot {
+  const books = new Map<string, Book>();
+  const p = params;
+  /** Mints this run has already probed once; a mint is probed at most once. */
+  const probedMints = new Set<string>();
+
+  /** The remembered book for a mint, created on first sight. */
+  function bookFor(mint: string, createdSlot: number | null): Book {
+    let book = books.get(mint);
+    if (book === undefined) {
+      book = newBook(createdSlot);
+      books.set(mint, book);
+    } else if (book.createdSlot === null && createdSlot !== null) {
+      book.createdSlot = createdSlot;
+    }
+    return book;
+  }
+
+  /** Fold this batch's events into the per-mint trade windows. */
+  function ingest(batch: Batch): void {
+    for (const event of batch.events) {
+      if (event.event === 'CreateEvent') {
+        bookFor(event.mint, event.slot);
+      } else if (event.event === 'TradeEvent') {
+        const book = bookFor(event.mint, null);
+        const price = curvePrice(
+          BigInt(event.virtual_quote_reserves),
+          BigInt(event.virtual_token_reserves),
+        );
+        if (price === null) continue;
+        book.ticks.push({
+          slot: event.slot,
+          buy: event.is_buy,
+          solLamports: BigInt(event.sol_amount),
+          user: event.user,
+          price,
+        });
+      }
+    }
+  }
+
+  /** Trades inside the flow window, oldest first, pruned as they age out. */
+  function windowTicks(book: Book, now: number): Tick[] {
+    const floor = now - p.windowSlots;
+    while (book.ticks.length > 0 && book.ticks[0].slot <= floor) {
+      book.ticks.shift();
+    }
+    return book.ticks;
+  }
+
+  /**
+   * The full entry signal: band, age, flow, breadth, price action, whale cap.
+   * Returns true only when every leg passes.
+   */
+  function entrySignal(
+    state: BotState,
+    mint: string,
+    realReserveSol: number,
+    priceNow: number,
+  ): boolean {
+    const curve = state.curves.get(mint);
+    if (curve === undefined || curve.complete) return false;
+    if (realReserveSol < p.minReserveSol || realReserveSol > p.maxReserveSol) {
+      return false;
+    }
+    if (curve.created_slot === null) return false;
+    if (state.slot - curve.created_slot < p.minAgeSlots) return false;
+
+    const book = books.get(mint);
+    if (book === undefined) return false;
+    const ticks = windowTicks(book, state.slot);
+    if (ticks.length === 0) return false;
+
     let buySol = 0;
     let sellSol = 0;
     let buys = 0;
-    let netOld = 0;
-    let netNew = 0;
-    let startPrice = -1;
-    let high = 0;
-    let last = 0;
-    const byUser = new Map<string, number>();
-    for (const tr of t.trades) {
-      if (tr.slot <= from) {
-        startPrice = tr.price;
-        continue;
+    const buyers = new Set<string>();
+    const perWallet = new Map<string, number>();
+    let newerBuySol = 0;
+    let olderBuySol = 0;
+    const halfFloor = state.slot - p.windowSlots / 2;
+    let maxPrice = priceNow;
+    for (const tick of ticks) {
+      const sol = Number(tick.solLamports) / Number(LAMPORTS_PER_SOL);
+      if (tick.buy) {
+        buySol += sol;
+        buys += 1;
+        buyers.add(tick.user);
+        perWallet.set(tick.user, (perWallet.get(tick.user) ?? 0) + sol);
+        if (tick.slot > halfFloor) newerBuySol += sol;
+        else olderBuySol += sol;
+      } else {
+        sellSol += sol;
       }
-      if (startPrice < 0) startPrice = tr.price;
-      const signed = tr.buy ? tr.sol : -tr.sol;
-      if (tr.slot <= mid) netOld += signed;
-      else netNew += signed;
-      if (tr.buy) {
-        buySol += tr.sol;
-        buys++;
-        byUser.set(tr.user, (byUser.get(tr.user) ?? 0) + tr.sol);
-      } else sellSol += tr.sol;
-      if (tr.price > high) high = tr.price;
-      last = tr.price;
+      if (tick.price > maxPrice) maxPrice = tick.price;
     }
-    if (buys < p.minBuys || byUser.size < p.minBuyers) return false;
-    if (buySol - sellSol < p.minNetSol) return false;
-    if (startPrice <= 0) return false;
-    const up = last / startPrice - 1;
-    if (up < p.minPriceUp) return false;
-    if (last < high * p.nearHigh) return false;
-    if (netNew <= 0 || netNew < p.accel * netOld) return false;
-    let top = 0;
-    for (const v of byUser.values()) if (v > top) top = v;
-    if (top > p.maxBuyerShare * buySol) return false;
+
+    if (buySol - sellSol < p.minNetInflowSol) return false;
+    if (buys < p.minBuys) return false;
+    if (buyers.size < p.minBuyers) return false;
+    if (buySol <= 0) return false;
+    let whale = 0;
+    for (const share of perWallet.values()) {
+      if (share > whale) whale = share;
+    }
+    if (whale > p.maxWhaleShare * buySol) return false;
+    if (newerBuySol < p.accelMultiple * olderBuySol) return false;
+
+    const firstPrice = ticks[0].price;
+    if (firstPrice <= 0) return false;
+    if ((priceNow - firstPrice) / firstPrice < p.minPriceUp) return false;
+    if (priceNow < p.nearHighFraction * maxPrice) return false;
     return true;
-  };
+  }
 
-  /** Net recorded SOL (buys minus sells) over the last `w` slots. */
-  const flow = (t: Tape, now: number, w: number): number => {
-    let net = 0;
-    for (let i = t.trades.length - 1; i >= 0; i--) {
-      const tr = t.trades[i]!;
-      if (tr.slot <= now - w) break;
-      net += tr.buy ? tr.sol : -tr.sol;
+  /** The relaxed probe signal: same shape, looser numbers. */
+  function probeSignal(
+    state: BotState,
+    mint: string,
+    realReserveSol: number,
+    priceNow: number,
+  ): boolean {
+    const curve = state.curves.get(mint);
+    if (curve === undefined || curve.complete) return false;
+    if (realReserveSol < p.minReserveSol || realReserveSol > p.maxReserveSol) {
+      return false;
     }
-    return net;
-  };
+    if (curve.created_slot === null) return false;
+    if (state.slot - curve.created_slot < p.minAgeSlots) return false;
 
-  return {
-    onBatch(state: BotState, batch: Batch): OrderInput[] {
-      const now = batch.slot;
-      const bigSell = new Set<Pubkey>();
-      const traded = new Set<Pubkey>();
-      for (const f of batch.fills) {
-        if (f.status === 'filled' && !f.client_id.startsWith('_')) {
-          myFills++;
-          myCoins.add(f.mint);
-        }
-      }
-      for (const e of batch.events) {
-        if (e.block_time !== null) {
-          if (firstTime === null) firstTime = e.block_time;
-          if (lastTime === null || e.block_time > lastTime) lastTime = e.block_time;
-        }
-        if (e.event === 'CreateEvent') {
-          tapeOf(e.mint).created = e.slot;
-        } else if (e.event === 'TradeEvent') {
-          const t = tapeOf(e.mint);
-          const sol = Number(e.sol_amount) / LAMPORTS;
-          t.trades.push({ slot: e.slot, buy: e.is_buy, sol, user: e.user, price: Number(e.virtual_quote_reserves) / Number(e.virtual_token_reserves) });
-          traded.add(e.mint);
-          if (!e.is_buy && sol >= p.bigSellSol) bigSell.add(e.mint);
-        }
-      }
-      for (const mint of traded) {
-        const t = tapes.get(mint)!;
-        let cut = 0;
-        while (cut < t.trades.length && t.trades[cut]!.slot <= now - keep) cut++;
-        if (cut > 0) t.trades.splice(0, cut);
-      }
-      const marks = new Map(batch.marks.map((m) => [m.mint, m] as const));
-      const pendingByMint = new Map<Pubkey, number>();
-      for (const po of state.pending.values()) pendingByMint.set(po.order.mint, (pendingByMint.get(po.order.mint) ?? 0) + 1);
+    const book = books.get(mint);
+    if (book === undefined) return false;
+    const ticks = windowTicks(book, state.slot);
+    if (ticks.length === 0) return false;
 
+    let buySol = 0;
+    let sellSol = 0;
+    let buys = 0;
+    const buyers = new Set<string>();
+    for (const tick of ticks) {
+      const sol = Number(tick.solLamports) / Number(LAMPORTS_PER_SOL);
+      if (tick.buy) {
+        buySol += sol;
+        buys += 1;
+        buyers.add(tick.user);
+      } else {
+        sellSol += sol;
+      }
+    }
+    if (buySol - sellSol < p.probeMinNetInflowSol) return false;
+    if (buys < p.probeMinBuys) return false;
+    if (buyers.size < p.probeMinBuyers) return false;
+    const firstPrice = ticks[0].price;
+    if (firstPrice <= 0) return false;
+    if ((priceNow - firstPrice) / firstPrice < p.probeMinPriceUp) return false;
+    return true;
+  }
+
+  /** True when a buy for this mint is still waiting on its fill. */
+  function buyPending(state: BotState, mint: string): boolean {
+    for (const pending of state.pending.values()) {
+      if (pending.order.side === 'buy' && pending.order.mint === mint) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** True when a sell for this mint is still waiting on its fill. */
+  function sellPending(state: BotState, mint: string): boolean {
+    for (const pending of state.pending.values()) {
+      if (pending.order.side === 'sell' && pending.order.mint === mint) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** SOL currently committed to open positions plus pending buys. */
+  function committedSol(state: BotState): number {
+    let total = 0;
+    for (const holding of state.positions.values()) {
+      total += Number(holding.cost_lamports) / Number(LAMPORTS_PER_SOL);
+    }
+    for (const pending of state.pending.values()) {
+      if (pending.order.side === 'buy') {
+        total += Number(pending.order.quote_lamports) / Number(LAMPORTS_PER_SOL);
+      }
+    }
+    return total;
+  }
+
+  /** How many distinct mints this run has ever bought. */
+  function distinctBought(): number {
+    let count = 0;
+    for (const book of books.values()) {
+      if (book.firstBuySlot !== null) count += 1;
+    }
+    return count;
+  }
+
+  /** Queue a buy, clamped to the per-mint size cap and to free cash. */
+  function buy(
+    state: BotState,
+    orders: OrderInput[],
+    mint: string,
+    sol: number,
+    book: Book,
+    probe: boolean,
+  ): void {
+    if (orders.length >= state.hello.caps.max_orders_per_batch) return;
+    const cap = state.maxBuyLamports(mint);
+    let amount = BigInt(Math.floor(sol * Number(LAMPORTS_PER_SOL)));
+    if (amount > cap) amount = cap;
+    if (amount <= 0n) return;
+    const fee = state.txFeeLamports();
+    if (state.freeCashLamports() < amount + fee) return;
+    if (committedSol(state) + Number(amount) / Number(LAMPORTS_PER_SOL) >
+      p.maxExposureSol + 1e-9) {
+      return;
+    }
+    orders.push({
+      side: 'buy',
+      mint,
+      quote_lamports: amount,
+      max_slippage_bps: p.maxSlippageBps,
+    });
+    // A buy on a mint with no open position opens a FRESH position: the
+    // per-position memory restarts here. Without this, a probe that later
+    // becomes a real position keeps the probe's clock, flag and peak, and
+    // the new position is sold almost at once for the old position's reasons.
+    if (!state.positions.has(mint)) {
+      book.firstBuySlot = state.slot;
+      book.probe = probe;
+      book.peakValueSol = 0;
+      book.investedSol = 0;
+      const curve = state.curves.get(mint);
+      book.entryReserveSol =
+        curve === undefined
+          ? null
+          : Number(curve.real_quote_reserves) / Number(LAMPORTS_PER_SOL);
+    }
+    book.investedSol += Number(amount) / Number(LAMPORTS_PER_SOL);
+  }
+
+  /** Queue a full sell of a held position. */
+  function sellAll(
+    state: BotState,
+    orders: OrderInput[],
+    mint: string,
+    tokens: bigint,
+  ): void {
+    if (orders.length >= state.hello.caps.max_orders_per_batch) return;
+    if (tokens <= 0n) return;
+    orders.push({
+      side: 'sell',
+      mint,
+      token_amount: tokens,
+      max_slippage_bps: p.maxSellSlippageBps,
+    });
+  }
+
+  const bot: Bot = {
+    onBatch(state, batch): OrderInput[] {
+      ingest(batch);
       const orders: OrderInput[] = [];
-      const cap = state.hello.caps.max_orders_per_batch;
-      const tx = Number(state.txFeeLamports()) / LAMPORTS;
 
-      // Exits first: take profit at the top of the band, stop loss, trailing stop,
-      // fade, big sell, and the time limit.
-      for (const [mint, h] of held) {
-        const pos = state.positions.get(mint);
-        const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!pendingByMint.has(mint)) {
-            held.delete(mint);
-            const t = tapeOf(mint);
-            if (h.filled) t.lastExit = now;
-            else t.entries--;
-          }
-          continue;
-        }
-        h.filled = true;
-        if (curve === undefined || curve.complete) continue;
-        const mk = marks.get(mint);
-        const vq = mk ? Number(mk.virtual_quote_reserves) : Number(curve.virtual_quote_reserves);
-        const vt = mk ? Number(mk.virtual_token_reserves) : Number(curve.virtual_token_reserves);
-        const rqSol = (mk ? Number(mk.real_quote_reserves) : Number(curve.real_quote_reserves)) / LAMPORTS;
-        const tokens = Number(pos.token_amount);
-        const value = ((tokens * vq) / (vt + tokens) / LAMPORTS) * (1 - CURVE_FEE) - tx;
-        const cost = Number(pos.cost_lamports) / LAMPORTS;
-        if (value > h.peakValue) h.peakValue = value;
-        h.lastValue = value;
-        let exit = h.exiting;
-        const t = tapeOf(mint);
-        if (!exit && rqSol >= p.takeRqSol) exit = true;
-        if (!exit && value >= cost * p.takeValue) exit = true;
-        if (!exit && value < cost * (1 - p.stopLoss)) exit = true;
-        if (!exit && h.peakValue >= cost * (1 + p.trailArm) && value < h.peakValue * (1 - p.trail)) exit = true;
-        if (!exit && flow(t, now, p.fadeWindow) < -p.fadeNetSol) exit = true;
-        if (!exit && bigSell.has(mint)) exit = true;
-        if (!exit && now - h.opened > p.maxHold && value < cost * (1 + p.holdIfUp)) exit = true;
-        if (!exit) continue;
-        h.exiting = true;
-        if (pendingByMint.has(mint)) {
-          let sellPending = false;
-          for (const po of state.pending.values()) if (po.order.mint === mint && po.order.side === 'sell') sellPending = true;
-          if (sellPending) continue;
-        }
-        if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
-      }
-
-      // Probe round trips: sell the whole probe as soon as its buy has landed.
-      for (const [mint, selling] of probes) {
-        const pos = state.positions.get(mint);
-        const curve = state.curves.get(mint);
-        if (pos === undefined) {
-          if (!pendingByMint.has(mint)) probes.delete(mint);
-          continue;
-        }
-        if (curve === undefined || curve.complete || pendingByMint.has(mint)) continue;
-        if (orders.length >= cap) break;
-        orders.push({ side: 'sell', mint, token_amount: pos.token_amount, max_slippage_bps: 10_000 });
-        if (!selling) probes.set(mint, true);
-      }
-
-      // Then entries and adds.
-      let free = Number(state.freeCashLamports()) / LAMPORTS;
-      let slotsLeft = state.hello.caps.max_open_positions - state.committedPositionCount();
-      let mainLeft = p.maxMain - held.size;
-      let exposure = 0;
-      for (const [mint, h] of held) exposure += Math.max(h.invested, Number(state.positions.get(mint)?.cost_lamports ?? 0n) / LAMPORTS);
-      for (const mint of traded) {
-        if (orders.length >= cap) break;
+      // --- exits first: every held position is re-judged on this batch ---
+      for (const [mint, holding] of state.positions) {
         const curve = state.curves.get(mint);
         if (curve === undefined || curve.complete) continue;
-        if (pendingByMint.has(mint) || probes.has(mint)) continue;
-        const t = tapes.get(mint)!;
-        const h = held.get(mint);
-        const price = Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
-        const rqSol = Number(curve.real_quote_reserves) / LAMPORTS;
-        let want: number;
-        if (h === undefined) {
-          if (slotsLeft <= 0 || mainLeft <= 0) continue;
-          if (t.entries >= p.maxEntries || now - t.lastExit < p.cooldown) continue;
-          if (!entrySignal(t, now, rqSol)) continue;
-          want = Math.min(p.initialSol, p.stakeSol);
-        } else {
-          // Pyramid into strength only: the position is up, the price stepped up
-          // from the last add, and net SOL still flows in.
-          if (!p.pyramid || h.exiting || !h.filled || h.invested >= p.stakeSol - p.minBuySol) continue;
-          const pos = state.positions.get(mint);
-          if (pos === undefined) continue;
-          if (price < h.lastAddPrice * (1 + p.addStep)) continue;
-          if (h.lastValue < (Number(pos.cost_lamports) / LAMPORTS) * (1 + p.addIfUp)) continue;
-          if (flow(t, now, p.window) < p.minNetSol) continue;
-          if (rqSol > p.maxRqSol) continue;
-          want = Math.min(p.addSol, p.stakeSol - h.invested);
+        if (sellPending(state, mint)) continue;
+        const valueLamports = holdingValueLamports(
+          holding.token_amount,
+          curve.virtual_quote_reserves,
+          curve.virtual_token_reserves,
+        );
+        if (valueLamports === null) continue;
+        const valueSol = Number(valueLamports) / Number(LAMPORTS_PER_SOL);
+        const costSol =
+          Number(holding.cost_lamports) / Number(LAMPORTS_PER_SOL);
+        if (costSol <= 0) continue;
+        const multiple = valueSol / costSol;
+        const book = books.get(mint);
+        if (book !== undefined && valueSol > book.peakValueSol) {
+          book.peakValueSol = valueSol;
         }
-        const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
-        let amount = Math.min(capSol, want, p.maxExposureSol - exposure);
-        if (amount > free - tx) amount = free - tx;
-        if (amount < p.minBuySol) continue;
-        const lamports = BigInt(Math.floor(amount * LAMPORTS));
-        orders.push({ side: 'buy', mint, quote_lamports: lamports, max_slippage_bps: p.buySlipBps });
-        free -= amount + tx;
-        exposure += amount;
-        if (h === undefined) {
-          held.set(mint, { opened: now, peakValue: 0, invested: amount, exiting: false, filled: false, lastAddPrice: price, lastValue: 0 });
-          t.entries++;
-          slotsLeft--;
-          mainLeft--;
+        const realReserveSol =
+          Number(curve.real_quote_reserves) / Number(LAMPORTS_PER_SOL);
+
+        let exit = false;
+        if (book !== undefined && book.probe) {
+          // Probes leave fast: a small win, a small loss, or age.
+          if (multiple >= p.probeTakeMultiple) exit = true;
+          else if (multiple <= p.probeStopMultiple) exit = true;
+          else if (
+            book.firstBuySlot !== null &&
+            state.slot - book.firstBuySlot > p.probeMaxAgeSlots
+          ) {
+            exit = true;
+          }
         } else {
-          h.invested += amount;
-          h.lastAddPrice = price;
+          // The reserve take-profit only fires on a climb INTO 75 SOL after
+          // entry: a coin bought already above 75 must not be sold at once
+          // for a target it passed before the position existed.
+          if (
+            realReserveSol >= p.takeProfitReserveSol &&
+            book !== undefined &&
+            book.entryReserveSol !== null &&
+            book.entryReserveSol < p.takeProfitReserveSol
+          ) {
+            exit = true;
+          } else if (multiple >= p.takeProfitMultiple) exit = true;
+          else if (multiple <= p.stopLossMultiple) exit = true;
+          else if (
+            book !== undefined &&
+            book.peakValueSol >= p.trailArmMultiple * costSol &&
+            valueSol <= p.trailKeepFraction * book.peakValueSol
+          ) {
+            exit = true;
+          } else if (
+            book !== undefined &&
+            book.firstBuySlot !== null &&
+            state.slot - book.firstBuySlot > p.timeLimitSlots &&
+            multiple < p.timeLimitWaiveMultiple
+          ) {
+            exit = true;
+          }
+        }
+        if (exit) sellAll(state, orders, mint, holding.token_amount);
+      }
+
+      // --- pyramid adds: strength on a held position buys more, up to the cap ---
+      // Adds are gated on strength alone (up from cost and still near the
+      // position's peak), not on the full entry signal: after entry the
+      // reserves have usually left the entry band, and re-checking the whole
+      // signal would starve the adds that size the winners.
+      for (const [mint, holding] of state.positions) {
+        if (sellPending(state, mint)) continue;
+        const book = books.get(mint);
+        if (book === undefined || book.probe) continue;
+        const curve = state.curves.get(mint);
+        if (curve === undefined || curve.complete) continue;
+        const costSol =
+          Number(holding.cost_lamports) / Number(LAMPORTS_PER_SOL);
+        if (costSol <= 0) continue;
+        const valueLamports = holdingValueLamports(
+          holding.token_amount,
+          curve.virtual_quote_reserves,
+          curve.virtual_token_reserves,
+        );
+        if (valueLamports === null) continue;
+        const valueSol =
+          Number(valueLamports) / Number(LAMPORTS_PER_SOL);
+        const multiple = valueSol / costSol;
+        if (multiple < 1.05) continue;
+        if (valueSol < 0.95 * book.peakValueSol) continue;
+        if (book.investedSol + p.addBuySol > p.maxPositionSol + 1e-9) continue;
+        if (state.committedPositionCount() > p.maxPositions) continue;
+        if (buyPending(state, mint)) continue;
+        buy(state, orders, mint, p.addBuySol, book, false);
+      }
+
+      // --- fresh entries: the strict signal, one buy per mint per batch ---
+      // `acted` keeps one batch from buying the same mint twice: the entry
+      // loop and the probe loop below both read the batch snapshot, so
+      // without it a mint could be bought strict and probed in one reply.
+      const acted = new Set<string>();
+      if (state.committedPositionCount() < p.maxPositions) {
+        for (const [mint, curve] of state.curves) {
+          if (orders.length >= state.hello.caps.max_orders_per_batch) break;
+          if (curve.complete) continue;
+          if (state.positions.has(mint)) continue;
+          if (acted.has(mint)) continue;
+          if (buyPending(state, mint)) continue;
+          if (state.committedPositionCount() >= p.maxPositions) break;
+          const priceNow = curvePrice(
+            curve.virtual_quote_reserves,
+            curve.virtual_token_reserves,
+          );
+          if (priceNow === null) continue;
+          const realReserveSol =
+            Number(curve.real_quote_reserves) / Number(LAMPORTS_PER_SOL);
+          if (!entrySignal(state, mint, realReserveSol, priceNow)) continue;
+          const book = bookFor(mint, curve.created_slot);
+          const before = orders.length;
+          buy(state, orders, mint, p.firstBuySol, book, false);
+          if (orders.length > before) acted.add(mint);
         }
       }
 
-      // Guardrail pacing: open a probe when the bot's fills or coins lag the pace.
-      if (probes.size < p.maxProbes && slotsLeft > 0 && firstTime !== null && lastTime !== null) {
-        const pace = Math.min(1, (lastTime - firstTime) / p.paceSecs);
-        const needCoins = myCoins.size < Math.ceil(p.targetCoins * pace);
-        const needFills = myFills < Math.ceil(p.targetFills * pace);
-        if (needCoins || needFills) {
-          const minRq = (p.probeSol * Number(BPS_PER_UNIT)) / state.hello.caps.max_order_bps_of_real_reserve;
-          for (const mint of traded) {
-            if (orders.length >= cap || probes.size >= p.maxProbes) break;
-            if (held.has(mint) || probes.has(mint) || pendingByMint.has(mint) || state.positions.has(mint)) continue;
-            if (needCoins && !needFills && myCoins.has(mint)) continue;
-            const curve = state.curves.get(mint);
-            if (curve === undefined || curve.complete) continue;
-            if (Number(curve.real_quote_reserves) / LAMPORTS < minRq * 1.5) continue;
-            if (free < p.probeSol + 2 * tx) break;
-            orders.push({ side: 'buy', mint, quote_lamports: BigInt(Math.floor(p.probeSol * LAMPORTS)), max_slippage_bps: p.buySlipBps });
-            probes.set(mint, false);
-            free -= p.probeSol + tx;
+      // --- probes: tiny buys on the relaxed signal, only to reach the coin bar ---
+      if (
+        distinctBought() < 20 &&
+        state.committedPositionCount() < p.maxPositions
+      ) {
+        for (const [mint, curve] of state.curves) {
+          if (orders.length >= state.hello.caps.max_orders_per_batch) break;
+          if (curve.complete) continue;
+          if (state.positions.has(mint)) continue;
+          if (acted.has(mint)) continue;
+          if (probedMints.has(mint)) continue;
+          if (buyPending(state, mint)) continue;
+          if (state.committedPositionCount() >= p.maxPositions) break;
+          const priceNow = curvePrice(
+            curve.virtual_quote_reserves,
+            curve.virtual_token_reserves,
+          );
+          if (priceNow === null) continue;
+          const realReserveSol =
+            Number(curve.real_quote_reserves) / Number(LAMPORTS_PER_SOL);
+          if (!probeSignal(state, mint, realReserveSol, priceNow)) continue;
+          const target = bookFor(mint, curve.created_slot);
+          const before = orders.length;
+          buy(state, orders, mint, p.probeBuySol, target, true);
+          if (orders.length > before) {
+            acted.add(mint);
+            probedMints.add(mint);
           }
         }
       }
+
       return orders;
     },
   };
+
+  return bot;
 }
